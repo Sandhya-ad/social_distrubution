@@ -23,21 +23,6 @@
 
 
 <script>
-    function getCookie(name) {
-        let cookieValue = null;
-        if (document.cookie && document.cookie !== '') {
-            const cookies = document.cookie.split(';');
-            for (let i = 0; i < cookies.length; i++) {
-                const cookie = cookies[i].trim();
-                // Check if this cookie name matches the requested one
-                if (cookie.startsWith(name + '=')) {
-                    cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
-                    break;
-                }
-            }
-        }
-        return cookieValue;
-    }
     document.addEventListener("DOMContentLoaded", function () {
         document.querySelectorAll(".delete-follower").forEach(button => {
             button.onclick = async function () {
@@ -53,16 +38,14 @@
 
                 let response = await fetch(deleteUrl, { 
                     method: "DELETE",
-                    headers: { "Content-Type": "application/json",
-                    "X-CSRFToken": getCookie("csrftoken")
-                    },
-                    body: JSON.stringify({ id: followerId })  //  Send `follower_fqid` in body
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ id: followerId })  // ✅ Send `follower_fqid` in body
                 });
 
                 let result = await response.json();
                 if (response.ok) {
                     alert(result.message || "Follower removed successfully.");
-                    this.parentElement.remove();  //  Remove from UI
+                    this.parentElement.remove();  // ✅ Remove from UI
                 } else {
                     alert(result.error || "Error removing follower.");
                 }
