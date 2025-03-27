@@ -11,17 +11,32 @@
                 <strong>{{ friend.displayName }}</strong> ({{ friend.id }})
                 <button class="unfriend-button btn btn-danger btn-sm"
                         data-friend-id="{{ friend.id }}">
-                    Unfriend ❌
+                    Unfriend 
                 </button>
             </li>
         </ul>
         {% endfor %}
     {% else %}
-        <p>No friends yet.</p>  <!-- ✅ Correctly outside <ul> -->
+        <p>No friends yet.</p>  
     {% endif %}
 </div>
 
 <script>
+    function getCookie(name) {
+        let cookieValue = null;
+        if (document.cookie && document.cookie !== '') {
+            const cookies = document.cookie.split(';');
+            for (let i = 0; i < cookies.length; i++) {
+                const cookie = cookies[i].trim();
+                // Check if this cookie name matches the requested one
+                if (cookie.startsWith(name + '=')) {
+                    cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                    break;
+                }
+            }
+        }
+        return cookieValue;
+    }
     document.addEventListener("DOMContentLoaded", function () {
         document.querySelectorAll(".unfriend-button").forEach(button => {
             button.onclick = async function () {
@@ -37,8 +52,10 @@
 
                 let response = await fetch(deleteUrl, { 
                     method: "DELETE",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ followee_id: friendId })  // ✅ Send `friend_id` in body
+                    headers: { "Content-Type": "application/json",
+                    "X-CSRFToken": getCookie("csrftoken")
+                     },
+                    body: JSON.stringify({ followee_id: friendId })  
                 });
 
                 let result = await response.json();

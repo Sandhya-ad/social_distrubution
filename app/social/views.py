@@ -1,14 +1,14 @@
 from django.views.decorators.csrf import csrf_exempt
 from django.http import JsonResponse
 from rest_framework import generics, status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.response import Response
 from rest_framework.views import APIView 
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated 
 from django.views.decorators.csrf import csrf_exempt
 from django.db.models import Count, Q
 from .serializers import PostSerializer, AuthorSerializer
-from .models import Post, Author, Follow, FollowRequest,Inbox
+from .models import Post, Author, Follow, FollowRequest,Inbox, User
 import requests
 from django.shortcuts import render, redirect, get_object_or_404
 from .forms import PostForm, EditProfileForm
@@ -24,10 +24,17 @@ from django.db import transaction  # Correct placement of transaction import
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
 from .models import Post, Author
+from django.contrib.admin.sites import site
+from django.contrib.admin.views.decorators import staff_member_required
+from django.db import connection, DatabaseError
+from django.contrib import messages
+from django.shortcuts import render, redirect
 
 # Like
-from .models import Post, PostLike, Comment
-from .serializers import PostLikeSerializer
+from .models import Post, Comment
+from .serializers import LikeSerializer
+from .models import Like
+from .authentication import NodeBasicAuthentication
 
 import requests  # Correct placement of requests import
 from django.conf import settings
@@ -35,6 +42,13 @@ import json
 import os
 from rest_framework.pagination import PageNumberPagination
 from .utils import *
+
+from .github_activity import fetch_user_activity
+
+def get_base_url(request):
+    """Extracts the base URL (protocol + domain) from the request"""
+    return f"{request.scheme}://{request.get_host()}"
+
 
 
 ######################################
@@ -45,17 +59,46 @@ from .utils import *
 def stream(request):
     friends = get_friends(request.user.author)
 
+    # Check for recent github activity of the current user
+    # if request.user.author.github:
+    #     if not request.session.get("github_access_token"):
+    #         # Redirect the user to the authorization URL
+    #         return redirect("social:github_authorize")
+        
+    #     github_response = fetch_user_activity(request)
+    #     if github_response == "invalid_token":
+    #         # Token is invalid; redirect the user to reauthorize
+    #         return redirect("social:github_authorize")
+        
+
     # Filter posts
     post_list = Post.objects.filtered(
         authors=friends,
         visibilities=['PUBLIC', 'FRIENDS']
     )
+        # Add `is_liked` status to each post
+    for post in post_list:
+        if request.user.is_authenticated:
+            try:
+                author = request.user.author
+                post.is_liked = Like.objects.filter(object=post.id, author=author).exists()
+            except:
+                post.is_liked = False
+        else:
+            post.is_liked = False
+
 
     # Handle likes for comments
     for post in post_list:
         for comment in post.comments.all():
-            comment.is_liked = request.user.author in comment.likes.all() if request.user.is_authenticated else False
-
+            if request.user.is_authenticated:
+                try:
+                    author = request.user.author
+                    comment.is_liked = Like.objects.filter(author=author, object=comment.id).exists()
+                except:
+                    comment.is_liked = False
+            else:
+                comment.is_liked = False
     # Pagination
     paginator = Paginator(post_list, 10)
     page_number = request.GET.get('page')
@@ -68,25 +111,38 @@ def stream(request):
 #           AUTHOR AREA             
 ######################################
 
+from django.contrib.auth import authenticate, login
+from django.contrib import messages
+from django.shortcuts import render, redirect
+from django.contrib.auth.models import User
 
 def login_page(request):
     if request.method == "POST":
         username = request.POST.get('username')
         password = request.POST.get('password')
 
-        if not User.objects.filter(username=username).exists():
-            messages.error(request, 'Username does not exist')
+        # Check if the user exists
+        try:
+            user = User.objects.get(username=username)
+        except User.DoesNotExist:
+            messages.error(request, 'Username does not exist. Please register.')
             return redirect('social:login')
 
+        # Authenticate the user
         user = authenticate(username=username, password=password)
 
         if user is None:
-            messages.error(request, 'Password does not match username')
+            messages.error(request, 'Password does not match username.')
             return redirect('social:login')
 
-        else:
-            login(request, user)
-            return redirect('social:index')
+        # Check if the account is active
+        if not user.is_active:
+            messages.error(request, 'Your account is not active. Please wait for admin approval.')
+            return redirect('social:login')
+
+        # Log the user in
+        login(request, user)
+        return redirect('social:index')
 
     return render(request, 'social/login.html')
 
@@ -95,64 +151,132 @@ def logout_page(request):
     logout(request)
     return redirect('social:login')
 
+@staff_member_required
+def custom_admin_view(request):
+    return render(request, 'admin/database.html')
+
+@staff_member_required
+def send_command(request):
+    data = json.loads(request.body)
+    print(data)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(data["input_text"])
+            result = cursor.fetchall()
+            print(str(result))
+    except DatabaseError as e:
+        result = e
+    data = {
+        'output': repr(result)
+    }
+    return JsonResponse(data, status=200)
+
+@staff_member_required
+def start_terminal(request):
+    
+    with connection.cursor() as cursor:
+        result = connection.introspection.table_names()
+        print(str(result))
+    
+    data = {
+        'output': result
+    }
+    return JsonResponse(data, status=200)
 
 def register(request):
     if request.method == "POST":
-        print(request.POST)
         username = request.POST.get('username')
         password = request.POST.get('password')
         displayName = request.POST.get('displayName')
+        github = request.POST.get('github')
 
-        if User.objects.filter(username=username).exists():
-            messages.error(request, "Username already taken.")
-            # return 400 since new user is not created
+        # If the GitHub field is empty, set it to None (null)
+        if not github.strip():
+            github = None
+
+        # Check if the displayName is already taken
+        if Author.objects.filter(displayName=displayName).exists():
+            messages.error(request, "Display Name already taken. Please choose another.")
             return render(request, 'social/register.html', status=400)
 
-        user = User.objects.create_user(username=username, password=password)
+        # Check if the username is already taken
+        if User.objects.filter(username=username).exists():
+            messages.error(request, "Username already taken.")
+            return render(request, 'social/register.html', status=400)
 
-        host = "http://localhost:8000/social/api/"
+        # Create user but set is_active=False until a superuser approves
+        user = User.objects.create_user(username=username, password=password, is_active=False)
 
-        author = Author.objects.create(
-            user=user, host=host, displayName=displayName)
+        # Get the host from the request
+        host_url = request.build_absolute_uri('/').rstrip('/')
+        host = f"{host_url}/social/api/"
+        
+        # Create the Author object with github being None if it was empty
+        Author.objects.create(user=user, host=host, displayName=displayName, github=github)
 
-        author.save()
-
-        user = authenticate(request, username=username, password=password)
-        if user is not None:
-            login(request, user)
-            return redirect('social:index')
-
-        # create_author()
+        # Display success message
+        messages.success(request, "Your account has been created! A superuser must activate it before you can log in.")
+        return redirect('social:login')
 
     return render(request, 'social/register.html')
 
+
 @api_view(['GET'])
 def get_author(request, id):
-    author = get_object_or_404(Author, id=f"http://localhost:8000/social/api/authors/{id}")
+    """
+    Retrieves an author using the correct full ID format.
+    """
+    base_url = get_base_url(request)  # Get request's base URL dynamically
+    full_author_id = f"{base_url}/social/api/authors/{id}"  # Construct the correct ID
+
+    author = get_object_or_404(Author, id=full_author_id)
     serializer = AuthorSerializer(author)
     return Response(serializer.data)
 
 @api_view(['GET'])
+def get_author_with_fqid(request, author_fqid):
+    '''
+    Returns an author using the author's fqid
+    '''
+    author_fqid = unquote(author_fqid)
+    author = get_object_or_404(Author, id=author_fqid)
+    serializer = AuthorSerializer(author)
+    return Response(serializer.data)
+
+
+@api_view(['GET'])
+@authentication_classes([NodeBasicAuthentication])
 def get_authors(request):
-    authors = Author.objects.all()
+    """
+    Retrieves authors whose `host` starts with the requesting base URL.
+    """
+    base_url = get_base_url(request)  # Extract base domain
+    authors = Author.objects.filter(host__startswith=base_url)  # Allow flexibility
+
     serializer = AuthorSerializer(authors, many=True)
     return Response(serializer.data)
 
 @login_required
 def profile_page(request, id):
-    #Get the author
-    currentAuthor = Author.objects.filter(id=f"http://localhost:8000/social/api/authors/{id}").get()
+    """Retrieves the profile page of an author."""
+    base_url = get_base_url(request)  # Get the correct host dynamically
+    full_author_id = f"{base_url}/social/api/authors/{id}"  # Construct correct ID
     
-    #Get all the posts
-    posts = Post.objects.filter(author=currentAuthor).values()
+    # Get the author
+    currentAuthor = get_object_or_404(Author, id=full_author_id)
     
-    #We need type
+    following_number =  len(set(Follow.objects.filter(follower_id=full_author_id).values_list("followee_id", flat=True)))
+    follower_number = len(set(Follow.objects.filter(followee_id=full_author_id).values_list("follower_id", flat=True)))
+    
+    # Get all posts by this author (excluding deleted)
+    posts = Post.objects.filter(author=currentAuthor).exclude(visibility="DELETED").values()
+
+    # Format posts for rendering
     postsToRender = []
     for post in posts:
-        print(post["id"])
         postDict = {
             "title": post["title"],
-            "image": post["image"],
+            #"image": post["image"],
             "content": post["content"],
             "contentType": post["contentType"],
             "description": post["description"],
@@ -160,30 +284,57 @@ def profile_page(request, id):
         }
         postsToRender.append(postDict)
         
-    return render(request, 'social/profile.html', {"posts": postsToRender, "author":currentAuthor, 'profile_author_id':id})
+    return render(request, 'social/profile.html', {"posts": postsToRender, "author": currentAuthor, 'profile_author_id': id, 'followers': follower_number, 'following': following_number})
+
+from django.shortcuts import render, get_object_or_404, redirect
+from django.contrib import messages
+from .forms import EditProfileForm
+from .models import Author
 
 @login_required
 def profile_edit(request, id):
-    if request.POST:
-        author = Author.objects.filter(id = f"http://localhost:8000/social/api/authors/{id}").get()
-        form = EditProfileForm(request.POST, request.FILES, instance=author)
-        print("VALID")
-        if form.is_valid():
-            
-            form.save()
-            return redirect('social:profile_page', id=id)
+    """
+    Allows an author to edit their profile.
+    """
+    base_url = get_base_url(request)  # Get the correct host dynamically
+    full_author_id = f"{base_url}/social/api/authors/{id}"  # Construct correct ID
+
+    # Ensure the user is editing their own profile
     currentUser = request.user
-    currentAuthor = Author.objects.filter(user=currentUser).get()
-    form = EditProfileForm(request.POST, request.FILES, instance=currentAuthor)
+    currentAuthor = get_object_or_404(Author, user=currentUser)
+
     if str(id) != currentAuthor.id.split('/')[-1]:
         return redirect('social:profile_page', id=id)
+    
+    if request.method == "POST":
+        author = get_object_or_404(Author, id=full_author_id)
+        form = EditProfileForm(request.POST, instance=author)
+
+        if form.is_valid():
+            new_display_name = form.cleaned_data.get('displayName', None)
+            if new_display_name and Author.objects.filter(displayName=new_display_name).exclude(id=author.id).exists():
+                form.add_error('displayName', 'This display name is already taken. Please choose another.')
+                messages.error(request, 'This display name is already taken. Please choose another.')
+            else:
+                # Save the form data (including profileImage URL)
+                form.save()
+
+                # If we reach this point, the form is valid, and the image URL should be saved
+                messages.success(request, 'Profile updated successfully!')
+                return redirect('social:profile_page', id=id)
+        else:
+            messages.error(request, 'There was an error updating your profile. Please check the image URL.')
+
     else:
-        print("correct")
+        form = EditProfileForm(instance=currentAuthor)
+
     return render(request, 'social/profile_edit.html', {'form': form})
+
 
 
 class AuthorPostListAPIView(generics.ListAPIView):
     serializer_class = PostSerializer
+    permission_classes = [AllowAny]  # Allow anyone to list posts
 
     def get_queryset(self):
         author_id = self.kwargs['author_id']
@@ -191,6 +342,7 @@ class AuthorPostListAPIView(generics.ListAPIView):
     
 class AuthorPostCreateAPIView(generics.CreateAPIView):
     serializer_class = PostSerializer
+    permission_classes = [IsAuthenticated]  # Require authentication for creating posts
 
     def perform_create(self, serializer):
         author = Author.objects.get(id=self.kwargs['author_id'])
@@ -198,62 +350,8 @@ class AuthorPostCreateAPIView(generics.CreateAPIView):
 
 
 ######################################
-#            POST AREA              
+#           POST/INBOX AREA              
 ######################################
-
-# class PostListCreateAPIView(generics.ListCreateAPIView):
-#     queryset = Post.objects.all()
-#     serializer_class = PostSerializer
-
-#     def perform_create(self, serializer):
-#         author, created = Author.objects.get_or_create(
-#             user=self.request.user,
-#             defaults={"type": "author", "displayName": self.request.user.username}
-#         )
-#         serializer.save(author=author)
-
-#     def perform_destroy(self, instance):
-#         instance.visibility = 'DELETED'
-#         instance.save()
-
-
-class PostListCreateAPIView(generics.ListCreateAPIView):
-    queryset = Post.objects.all()
-    serializer_class = PostSerializer
-    permission_classes = [IsAuthenticated]
-
-    def perform_create(self, serializer):
-        # Ensure the author is created or retrieved for the current user
-        author, created = Author.objects.get_or_create(
-            user=self.request.user,
-            defaults={"type": "author", "displayName": self.request.user.username}
-        )
-        # Save the post with the author
-        serializer.save(author=author)
-
-    def perform_destroy(self, instance):
-        # Instead of deleting, mark the post as deleted
-        instance.visibility = 'DELETED'
-        instance.save()
-
-class PostDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Post.objects.all()
-    serializer_class = PostSerializer
-    lookup_field = 'internal_id'  # Using `internal_id` as the lookup field
-
-    def get_object(self):
-        # Fetch the post using its `internal_id`
-        return Post.objects.get(internal_id=self.kwargs['internal_id'])
-
-    def perform_update(self, serializer):
-        # You can add additional logic here if needed for updates
-        serializer.save()
-
-    def perform_destroy(self, instance):
-        # Instead of deleting, mark the post as deleted
-        instance.visibility = 'DELETED'
-        instance.save()
-
 
 @login_required
 def my_posts(request):
@@ -272,217 +370,6 @@ def my_posts(request):
 
     return render(request, 'social/my_posts.html', {'posts': posts})
 
-@login_required
-def create_post(request):
-    # First check if Author exists for the user
-    try:
-        author = Author.objects.get(user=request.user)
-    except Author.DoesNotExist:
-        # Create new Author if doesn't exist
-        author = Author.objects.create(
-            user=request.user,
-            type='author',
-            displayName=request.user.username,
-        )
-        author.save()
-
-    try:
-        if request.method == "POST":
-            form = PostForm(request.POST, request.FILES)
-            if form.is_valid():
-                # Get the cleaned data from the form.
-                post = form.save(commit=False)
-                post.author = author
-                post.save()
-                return redirect('social:index')
-        else:
-            form = PostForm()
-
-        return render(request, 'social/create_post.html', {'form': form})
-
-    except Exception as e:
-        print(f"Error creating post: {str(e)}")
-        messages.error(request, "Error creating post. Please try again.")
-
-    form = PostForm()
-    return render(request, 'social/create_post.html', {'form': form})
-
-
-@login_required
-def delete_post(request, internal_id):
-    try:
-        # First try to get the post without author check
-        post = Post.objects.get(internal_id=internal_id)
-        
-        # Print debug information
-        print(f"Post ID: {internal_id}")
-        print(f"Post Author: {post.author.user}")
-        print(f"Current User: {request.user}")
-        
-        # Then check if user is author
-        if post.author.user != request.user:
-            print("User is not the author")
-            return redirect('social:index')
-            
-        if request.method == "POST":
-            post.visibility = 'DELETED'
-            post.save()
-            # print(f"Post {internal_id} marked as deleted") 
-            return redirect('social:index')
-            
-    except Post.DoesNotExist:
-        print(f"No post found with ID: {internal_id}")
-        
-    return redirect('social:index')
-
-@login_required
-def update_post(request, id, internal_id):
-    post = get_object_or_404(Post, internal_id=internal_id, author__user=request.user)
-
-    if request.method == "POST":
-        form = PostForm(request.POST, request.FILES, instance=post)
-        if form.is_valid():
-            form.save()
-            return redirect('social:index')
-
-    else:
-        form = PostForm(instance=post)
-
-    return render(request, 'social/update_post.html', {'form': form})
-
-def post_detail(request, internal_id):
-    post = get_object_or_404(Post, internal_id=internal_id)
-    return render(request, 'social/post_detail.html', {'post': post})
-
-@api_view(['PUT'])
-def api_update_post(request, internal_id):
-    try:
-        post = Post.objects.get(internal_id=internal_id)
-    except Post.DoesNotExist:
-        return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
-    
-    serializer = PostSerializer(post, data=request.data)
-    if serializer.is_valid():
-        serializer.save()
-        return Response(serializer.data)
-    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-@api_view(['DELETE'])
-def api_delete_post(request, internal_id):
-    try:
-        post = Post.objects.get(internal_id=internal_id)
-    except Post.DoesNotExist:
-        return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
-    
-    post.delete()
-    return Response({"detail": "Post deleted successfully."}, status=status.HTTP_204_NO_CONTENT)
-
-@api_view(['GET'])
-def api_get_author_and_all_post(request, id):
-    try:
-        author = Author.objects.get(id=f"http://localhost:8000/social/api/authors/{id}")
-    except Author.DoesNotExist:
-        return Response({'error': 'Author not found'}, status=status.HTTP_404_NOT_FOUND)
-    
-    posts = Post.objects.filter(author=author)
-    post_serializer = PostSerializer(posts, many=True)
-
-    author_serializer = AuthorSerializer(author)
-
-    return Response({
-        'author': author_serializer.data,
-        'posts': post_serializer.data
-    })
-
-# @api_view(['GET'])
-# def get_author_and_post(request, author_id, internal_id):
-#     try:
-#         # Get the author by id
-#         author = Author.objects.get(id=f"http://localhost:8000/social/api/authors/{author_id}")
-        
-#         # Get the post by internal_id and make sure it's linked to the correct author
-#         post = Post.objects.get(internal_id=internal_id, author=author)
-#     except Author.DoesNotExist:
-#         return Response({'error': 'Author not found'}, status=status.HTTP_404_NOT_FOUND)
-#     except Post.DoesNotExist:
-#         return Response({'error': 'Post not found'}, status=status.HTTP_404_NOT_FOUND)
-
-#     author_serializer = AuthorSerializer(author)
-#     post_serializer = PostSerializer(post)
-    
-#     return Response({
-#         'author': author_serializer.data,
-#         'post': post_serializer.data
-#     })
-
-@api_view(['GET', 'PUT', 'DELETE'])
-def get_author_and_post(request, author_id, internal_id):
-    if (request.method == "GET"):
-        try:
-            # Get the author by id
-            author = Author.objects.get(id=f"http://localhost:8000/social/api/authors/{author_id}")
-            
-            # Get the post by internal_id and make sure it's linked to the correct author
-            post = Post.objects.get(internal_id=internal_id, author=author)
-        except Author.DoesNotExist:
-            return Response({'error': 'Author not found'}, status=status.HTTP_404_NOT_FOUND)
-        except Post.DoesNotExist:
-            return Response({'error': 'Post not found'}, status=status.HTTP_404_NOT_FOUND)
-
-        post_serializer = PostSerializer(post)
-
-        response_data = {
-            'post': post_serializer.data
-        }
-
-        return Response(response_data)
-    elif (request.method == "PUT"):
-        # request.method == "PUT", call update function
-        # return api_update_post(request, internal_id)
-        # ** Temporarily copied the content of api_update_post to avoid issue where request's type changed
-        try:
-            post = Post.objects.get(internal_id=internal_id)
-        except Post.DoesNotExist:
-            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
-        
-        serializer = PostSerializer(post, data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    else:
-        # request is DELETE, copying from api_p
-        try:
-            post = Post.objects.get(internal_id=internal_id)
-        except Post.DoesNotExist:
-            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
-        
-        post.visibility = "DELETED"
-        post.save()
-        return Response({"detail": "Post deleted successfully."}, status=status.HTTP_204_NO_CONTENT)
-
-
-@api_view(['GET'])
-def api_get_post_by_id(request, id):
-    try:
-        # Construct the full URL for the post
-        post_url = f"http://localhost:8000/social/api/authors/2/posts/{id}"
-        
-        print(f"Attempting to fetch post with URL: {post_url}")
-        
-        post = Post.objects.get(id=post_url)
-        print(f"Post found: {post}")
-    except Post.DoesNotExist:
-        print(f"Post with ID {id} not found.")
-        return Response({'error': 'Post not found'}, status=404)
-
-    post_serializer = PostSerializer(post)
-
-    print(f"Serialized Post Data: {post_serializer.data}")
-
-    return Response(post_serializer.data)
-
-
 ######################################
 #           FOLLOW/FOLLOWEE AREA      
 ######################################
@@ -493,14 +380,14 @@ class PostLikeView(APIView):
         """Check if the current user has liked the post"""
         try:
             # Construct the full post ID
-            full_post_id = f"http://localhost:8000/posts/{post_id}"
+            full_post_id = f"{request.get_host()}/social/posts/{post_id}"
             print(f"Looking for post with ID: {full_post_id}")
             
             post = get_object_or_404(Post, id=full_post_id)
             print(f"Found post: {post.title}")
             
-            has_liked = PostLike.objects.filter(
-                post=post,
+            has_liked = Like.objects.filter(
+                object=post.id,
                 author=request.user.author
             ).exists()
             
@@ -519,8 +406,8 @@ class PostLikeView(APIView):
     def delete(self, request, author_id, post_id):
         """Remove a like from the post"""
         post = get_object_or_404(Post, id=f"http://localhost:8000/posts/{post_id}")
-        like = PostLike.objects.filter(
-            post=post,
+        like = Like.objects.filter(
+            object=post.id,
             author=request.user.author
         )
         
@@ -534,18 +421,12 @@ class PostLikeView(APIView):
         )
     def post(self, request, author_id, post_id):
         try:
-            # Debug prints
-            # print("\n--- Post Like Debugging ---")
-            # print(f"Request User: {request.user.username}")
-            # print(f"Raw Author ID: {author_id}")
-            # print(f"Raw Post ID: {post_id}")
-            
             # Normalize author_id (remove URL if present)
             if isinstance(author_id, str) and '/authors/' in author_id:
                 author_id = author_id.split('/authors/')[-1].split('/')[0]
             
             # Construct the full post URL
-            full_post_url = f"http://localhost:8000/social/api/authors/{author_id}/posts/{post_id}"
+            full_post_url = f"{request.get_host()}/social/api/authors/{author_id}/posts/{post_id}"
             print(f"Constructed Post URL: {full_post_url}")
             
             # Find the post
@@ -587,17 +468,19 @@ class PostLikeView(APIView):
                 )
             
             # Check if like already exists
-            post_like, created = PostLike.objects.get_or_create(
-                post=post,
+            post_like, created = Like.objects.get_or_create(
+                object=post.id,
                 author=request_user_author
             )
-            
+
             if not created:
                 # Unlike if already liked
                 post_like.delete()
                 action = 'unliked'
             else:
                 action = 'liked'
+                # Send like to the inbox of the post's author
+                self.like_to_inbox(post, post_like)
             
             return Response({
                 'action': action,
@@ -612,6 +495,53 @@ class PostLikeView(APIView):
                 'error': 'An unexpected error occurred',
                 'details': str(e)
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        
+
+    def like_to_inbox(self, post, like):
+        '''
+        Sends a Like object to the post author's inbox
+        '''
+        try:
+            author_serial = post.author.id.split('/')[-1]
+            post_node = Node.objects.get(base_url=post.author.host)
+            # Change to use post.author.id instead of author_serial if it turns out inbox should actually use fqid
+            inbox_url = f"{post_node.base_url}authors/{author_serial}/inbox"
+            print(inbox_url)
+
+            # Create the like object according to the example format
+            like_data = {
+                "type": "like",
+                "author": {
+                    "type": "author",
+                    "id":like.author.id,
+                    "host": like.author.host,
+                    "displayName": like.author.displayName,
+                    "page": like.author.page,
+                    "github": like.author.github,
+                    "profileImage": like.author.profileImage
+                },
+                "published": like.published.isoformat(),
+                "id": like.id,
+                "object": post.id
+            }
+
+            # Send the post to the recipient's inbox
+            response = requests.post(
+                inbox_url,
+                json=like_data,
+                auth=(post_node.auth_username, post_node.auth_password),
+                headers={"Content-Type": "application/json"},
+                timeout=5
+            )
+            response.raise_for_status()
+            print(f"Successfully sent like to {post.author.id}")
+
+        except Node.DoesNotExist:
+            print(f"Node does not exist for host: {post.author.host}. May have been removed.")
+            pass
+        except Exception as e:
+            print(f"Failed to send like to {post.author.id}: {str(e)}")
+            pass
 
 # comments
 @api_view(['POST'])
@@ -666,9 +596,14 @@ def add_comment(request, author_id, post_id):
                 type='author',
                 displayName=request.user.username,
             )
-        
+        # Generate Comment URL-based ID
+        comment_internal_id = Comment.objects.count() + 1  # Ensure unique ID
+        comment_url_id = f"{request_user_author}/{comment_internal_id}"
+        print("DEBUG: commentID is", comment_url_id)
+
         # Create the comment
         comment = Comment.objects.create(
+            id=comment_url_id,
             type='comment',
             post=post,
             author=request_user_author,

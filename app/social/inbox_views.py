@@ -8,8 +8,10 @@ from django.db import transaction
 import requests
 import json
 from django.conf import settings
-from .models import Author, Post, FollowRequest, Inbox, Like, Comment
-
+from django.utils import timezone
+from .models import Author, Post, FollowRequest, Inbox, Like, Comment, Node, Follow
+from .authentication import NodeBasicAuthentication
+from rest_framework.authentication import SessionAuthentication, BasicAuthentication
 
 
 def follow_inbox_view(request):
@@ -49,15 +51,16 @@ def follow_inbox_view(request):
 
 class InboxView(APIView):
     """Handles fetching and storing items in an author's inbox."""
-
+    
     permission_classes = [AllowAny]
+    authentication_classes = [NodeBasicAuthentication]
 
     def get(self, request, author_id):
         """
         Fetches all items (posts, likes, comments, follow requests) in the inbox.
         """
         author_id = unquote(author_id)
-        expected_author_id = f"{settings.HOST}api/authors/{author_id}"
+        expected_author_id = f"http://{request.get_host()}/social/api/authors/{author_id}"
 
         print(f"Fetching inbox for: {expected_author_id}")
 
@@ -68,13 +71,12 @@ class InboxView(APIView):
         if not inbox:
             return Response({"type": "inbox", "items": []}, status=status.HTTP_200_OK)
 
-        # Fetch and format items
         inbox_items = []
 
-        # Fetch and format follow requests
+        # Process follow requests
         for fr in inbox.inbox_follows.all():
-            follower_data = self.get_author_details(fr.follower_id)
-            followee_data = self.get_author_details(fr.followee.id)
+            follower_data = self.format_author(get_object_or_404(Author, id=fr.follower_id))
+            followee_data = self.format_author(fr.followee)
 
             if follower_data and followee_data:
                 inbox_items.append({
@@ -84,23 +86,19 @@ class InboxView(APIView):
                     "object": followee_data
                 })
 
-        # Fetch and format posts
+        # Process posts
         for post in inbox.inbox_posts.all():
-            post_data = self.get_post_details(post.id)
-            if post_data:
-                inbox_items.append(post_data)
+            inbox_items.append(self.format_post(post, author_id))
 
-        # Fetch and format likes
+        # Process likes using `format_likes()`
+        # Process each like individually
         for like in inbox.inbox_likes.all():
-            like_data = self.get_like_details(like.id)
-            if like_data:
-                inbox_items.append(like_data)
+            inbox_items.append(self.format_like(like))
 
-        # Fetch and format comments
+
+        # Process comments using `format_comments()`
         for comment in inbox.inbox_comments.all():
-            comment_data = self.get_comment_details(comment.id)
-            if comment_data:
-                inbox_items.append(comment_data)
+            inbox_items.append(self.format_comments(comment))
 
         print(f"Returning {len(inbox_items)} items in the inbox.")
         return Response({"type": "inbox", "items": inbox_items}, status=status.HTTP_200_OK)
@@ -125,41 +123,124 @@ class InboxView(APIView):
             print(f" Error fetching author details for {author_url}: {e}")
             return None
 
-    def get_post_details(self, post_url):
-        """Fetches post details from an API."""
-        try:
-            response = requests.get(post_url, headers={"Content-Type": "application/json"})
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.RequestException as e:
-            print(f" Error fetching post details for {post_url}: {e}")
-            return None
+    def format_author(self,author):
+        """Returns the formatted author object."""
+        return {
+            "type": "author",
+            "id": author.id,
+            "host": author.host,
+            "displayName": author.displayName,
+            "github": author.github if author.github else "",
+            "profileImage": author.profileImage if author.profileImage else "",
+            "page": author.page if author.page else ""
+        }
 
-    def get_like_details(self, like_url):
-        """Fetches like details from an API."""
-        try:
-            response = requests.get(like_url, headers={"Content-Type": "application/json"})
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.RequestException as e:
-            print(f" Error fetching like details for {like_url}: {e}")
-            return None
+    def format_like(self, like):
+        """Returns formatted likes for the inbox."""
+        return {
+            "type": "like",
+            "id": like.id,
+            "published": like.published.isoformat(),
+            "author": self.format_author(like.author),
+            "object": like.object,  # This is now a URLField (string)
+        }
 
-    def get_comment_details(self, comment_url):
-        """Fetches comment details from an API."""
-        try:
-            response = requests.get(comment_url, headers={"Content-Type": "application/json"})
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.RequestException as e:
-            print(f" Error fetching comment details for {comment_url}: {e}")
-            return None
+
+    def format_comments(self, comments):
+        """Format comments for a post"""
+        comments_list = []
+        
+        # Handle if we're passed a single post instead of comments
+        if isinstance(comments, Post):
+            # Get comments for this post
+            comments = comments.comments.all()
+        # Handle if we're passed a single comment
+        elif isinstance(comments, Comment):
+            # Create a single-item list with this comment
+            return {
+                "type": "comment",
+                "id": comments.id,
+                "author": self.format_author(comments.author),
+                "comment": comments.comment,
+                "contentType": comments.contentType,
+                "published": comments.published.isoformat()
+            }
+        
+        # Now format each comment (for collections)
+        for comment in comments:
+            comments_list.append({
+                "type": "comment",
+                "id": comment.id,
+                "author": self.format_author(comment.author),
+                "comment": comment.comment,
+                "contentType": comment.contentType,
+                "published": comment.published.isoformat()
+            })
+        
+        return comments_list
+        
+    def format_comment_likes(self, comment):
+        """Returns formatted likes for a comment."""
+        return {
+            "type": "likes",
+            "id": f"{comment.id}/likes",
+            "page": f"http://{self.request.get_host()}/social/api/authors/{comment.author.id}/commented/{comment.id}/likes",
+            "page_number": 1,  # Pagination metadata
+            "size": 50,  # Default page size
+            "count": Like.objects.filter(object=comment.id).count(),  # Count total likes for this comment
+            "src": [
+                {
+                    "type": "like",
+                    "id": like.id,
+                    "published": like.published.isoformat(),
+                    "author": self.format_author(like.author),  # Format author details
+                    "object": comment.id  # The comment being liked
+                }
+                for like in Like.objects.filter(object=comment.id).order_by("-published")[:5]  # Limit to 5 likes
+            ]
+        }
+
+    def format_post(self, post, author_id):
+        """Returns the formatted post object in the correct structure."""
+        return {
+            "type": "post",
+            "id": post.id,
+            "title": post.title,
+            "description": post.description,
+            "contentType": post.contentType,
+            "content": post.content,
+            "published": post.published.isoformat(),
+            "visibility": post.visibility,
+            "page": post.page if post.page else "",
+            "author": self.format_author(post.author),  # Post author
+            "comments": self.format_comments(post.comments),  #  comments
+            "likes": self.format_likes(post)  # likes
+        }
+        
+    def format_likes(self, post):
+        """Returns formatted likes for a post."""
+        likes_list = []
+        # Get likes for this post
+        post_likes = Like.objects.filter(object=post.id)
+        
+        for like in post_likes:
+            likes_list.append({
+                "type": "like",
+                "id": like.id,
+                "published": like.published.isoformat(),
+                "author": self.format_author(like.author),
+                "object": like.object,
+            })
+    
+        return likes_list
+
+
 
     def post(self, request, author_id):
         """Stores any incoming request (posts, likes, comments, follows) in the inbox."""
 
         author_id = unquote(author_id)
-        expected_author_id = f"{settings.HOST}api/authors/{author_id}"
+        expected_author_id = f"http://{request.get_host()}/social/api/authors/{author_id}"
 
         print(f"Receiving new inbox item for: {expected_author_id}")
         author = get_object_or_404(Author, id=expected_author_id)
@@ -168,17 +249,28 @@ class InboxView(APIView):
         data = request.data
         item_type = data.get("type")
 
+        if self.check_disabled_nodes(data, item_type):
+            # Deny any post request if its sending data from a disabled node
+            return Response({"error": "Disabled Node"}, status=status.HTTP_403_FORBIDDEN)
+
         if item_type == "Follow":
             actor_data = data.get("actor", {})
             follower_id = actor_data.get("id")
+            follower_host = actor_data.get("host")
+
             if not follower_id:
                 return Response({"error": "Missing actor id"}, status=status.HTTP_400_BAD_REQUEST)
-            
-            # Check if the foreign author (follower) exists; if not, add them.
+
+            # Compare actor (sender) host to receiver's host
+            if follower_host and follower_host.rstrip("/") != author.host.rstrip("/"):
+                node, created = Node.objects.get_or_create(base_url=follower_host)
+                if created:
+                    print(f"Created new Node entry for host: {follower_host}")
+
             follower, created = Author.objects.update_or_create(
                 id=follower_id,
                 defaults={
-                    "host": actor_data.get("host", ""),
+                    "host": follower_host,
                     "displayName": actor_data.get("displayName", ""),
                     "github": actor_data.get("github", ""),
                     "profileImage": actor_data.get("profileImage", ""),
@@ -193,17 +285,149 @@ class InboxView(APIView):
             )
             inbox.inbox_follows.add(follow_request)
 
-        elif item_type == "Like":
-            like, _ = Like.objects.get_or_create(id=data["id"], defaults=data)
-            inbox.inbox_likes.add(like)
+            inbox.inbox_follows.add(follow_request)
 
-        elif item_type == "Comment":
-            comment, _ = Comment.objects.get_or_create(id=data["id"], defaults=data)
+
+        elif item_type == "like":
+            print("Received a like in the inbox")
+
+            like_id = data.get("id")
+            like_object = data.get("object")  # The URL of the post or comment being liked
+            like_author_data = data.get("author", {})
+            like_author_id = like_author_data.get("id", "")
+            like_published = data.get("published", timezone.now().isoformat())
+
+            if not (like_id and like_object and like_author_id):
+                return Response({"error": "Missing required like fields"}, status=status.HTTP_400_BAD_REQUEST)
+
+            # Create or update the author (may be remote)
+            author_instance, _ = Author.objects.update_or_create(
+                id=like_author_id,
+                defaults={
+                    "host": like_author_data.get("host", ""),
+                    "displayName": like_author_data.get("displayName", ""),
+                    "github": like_author_data.get("github", ""),
+                    "profileImage": like_author_data.get("profileImage", ""),
+                    "page": like_author_data.get("page", "")
+                }
+            )
+
+            like_obj = Like.objects.filter(
+                author=author_instance,
+                object=like_object
+            ).first()
+
+            if not like_obj:
+                like_obj = Like.objects.create(
+                    author=author_instance,
+                    object=like_object,
+                    published=like_published
+                )
+                inbox.inbox_likes.add(like_obj)
+                print(f"[INFO] Stored Like from {like_author_id} on {like_object}")
+            else:
+                print("Like arlready exists")
+                return Response({"error": "Follow request already exists"}, status=status.HTTP_409_CONFLICT)
+
+
+        elif item_type.lower() == "comment":
+            print("received comment")
+            comment_id = data.get("id")
+            comment_content = data.get("comment", "")
+            comment_author_data = data.get("author", {})
+            comment_author_id = comment_author_data.get("id", "")
+            comment_post_id = data.get("post", "")
+            comment_published = data.get("published", timezone.now().isoformat())
+            comment_content_type = data.get("contentType", "text/markdown")
+
+            # Ensure required fields are present
+            if not (comment_id and comment_author_id and comment_post_id and comment_content):
+                return Response({"error": "Missing required comment fields"}, status=status.HTTP_400_BAD_REQUEST)
+
+            # Get or create the comment author (handle remote authors)
+            author_instance, _ = Author.objects.update_or_create(
+                id=comment_author_id,
+                defaults={
+                    "host": comment_author_data.get("host", ""),
+                    "displayName": comment_author_data.get("displayName", ""),
+                    "github": comment_author_data.get("github", ""),
+                    "profileImage": comment_author_data.get("profileImage", ""),
+                    "page": comment_author_data.get("page", "")
+                }
+            )
+
+            # Ensure the post exists 
+            try:
+                post_instance = Post.objects.get(id=comment_post_id)
+            except Post.DoesNotExist:
+                return Response({"error": "Post not found"}, status=status.HTTP_404_NOT_FOUND)
+
+            # Create or update the comment
+            comment, _ = Comment.objects.update_or_create(
+                id=comment_id,
+                defaults={
+                    "type": "comment",
+                    "comment": comment_content,
+                    "published": comment_published,
+                    "author": author_instance,
+                    "post": comment_post_id,
+                    "contentType": comment_content_type,
+                }
+            )
+
             inbox.inbox_comments.add(comment)
+            print(f"[INFO] Stored comment by {author_instance.displayName} on post {comment_post_id}")
 
-        elif item_type == "Post":
-            post, _ = Post.objects.get_or_create(id=data["id"], defaults=data)
+
+
+        elif item_type.lower() == "post":
+            print("Received a post in the inbox")
+            
+            post_id = data.get("id")
+            post_title = data.get("title", "")
+            post_description = data.get("description", "")
+            post_content = data.get("content", "")
+            post_contentType = data.get("contentType", "text/plain")
+            post_visibility = data.get("visibility", "PUBLIC")
+            post_published = data.get("published", timezone.now().isoformat())
+            post_page = data.get("page", "")
+            post_author_data = data.get("author", {})
+            post_author_id = post_author_data.get("id", "")
+
+            if not (post_id and post_author_id and post_title):
+                return Response({"error": "Missing required post fields"}, status=status.HTTP_400_BAD_REQUEST)
+
+            # Ensure author exists (remote or local)
+            author_instance, _ = Author.objects.update_or_create(
+                id=post_author_id,
+                defaults={
+                    "host": post_author_data.get("host", ""),
+                    "displayName": post_author_data.get("displayName", ""),
+                    "github": post_author_data.get("github", ""),
+                    "profileImage": post_author_data.get("profileImage", ""),
+                    "page": post_author_data.get("page", "")
+                }
+            )
+
+            # Save the post with the remote ID
+            post, _ = Post.objects.update_or_create(
+                id=post_id,
+                defaults={
+                    "title": post_title,
+                    "description": post_description,
+                    "content": post_content,
+                    "contentType": post_contentType,
+                    "visibility": post_visibility,
+                    "published": post_published,
+                    "author": author_instance,
+                    "page": post_page or None
+                }
+            )
+
             inbox.inbox_posts.add(post)
+            print(f"[INFO] Stored post '{post_title}' from {post_author_id}")
+
+
 
         else:
             return Response({"error": "Invalid type"}, status=status.HTTP_400_BAD_REQUEST)
@@ -211,7 +435,29 @@ class InboxView(APIView):
         inbox.save()
         print(f" Stored {item_type} in inbox.")
         return Response({"message": f"{item_type} received and stored"}, status=status.HTTP_201_CREATED)
+    
 
+    def check_disabled_nodes(self, data, item_type):
+        '''
+        Returns true if data is from a host on a disabled node
+        '''
+        author_data = {}
+        # For Follow Request object, check the actor author's host
+        if item_type == "Follow":
+            author_data = data.get("actor", {})
+        else:
+            # For Post, Comment, and Like objects, check the author's host
+            author_data = data.get("author", {})
+
+        author_host = author_data.get("host")
+        disabled_nodes = Node.objects.filter(enabled=False)
+        # Check if actor_host matches any disabled node's base_url
+        for node in disabled_nodes:
+            if author_host == node.base_url:
+                print('Object is from a disabled node, rejecting')
+                return True
+            
+        return False
 
 
 
@@ -221,7 +467,7 @@ class InboxView(APIView):
         updates the FollowRequest status to "denied," and removes it from the Inbox only.
         """
         author_id = unquote(author_id)
-        expected_author_id = f"{settings.HOST}api/authors/{author_id}"
+        expected_author_id = f"http://{request.get_host()}/social/api/authors/{author_id}"
         author = get_object_or_404(Author, id=expected_author_id)
 
         try:

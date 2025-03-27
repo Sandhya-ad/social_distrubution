@@ -10,7 +10,113 @@ import requests
 from django.db import transaction
 import json
 from django.http import JsonResponse
-from .models import Follow, Author, FollowRequest, Inbox
+from .models import Follow, Author, FollowRequest, Inbox, Node
+from requests.auth import HTTPBasicAuth
+from .utils import get_base_url 
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+
+
+
+
+from urllib.parse import urljoin
+
+def fetch_remote_authors_view(request):
+    if not hasattr(request.user, 'author'):
+        return JsonResponse({"error": "Unauthorized"}, status=403)
+
+    node_url = request.GET.get("node")
+    if not node_url:
+        return JsonResponse({"error": "Missing node parameter"}, status=400)
+
+    print(f"[DEBUG] Fetching remote authors from: {node_url}")
+
+    try:
+        # Find the Node object that matches the requested node_url
+        try:
+            node = Node.objects.get(base_url=node_url)
+            username = node.auth_username
+            password = node.auth_password
+        except Node.DoesNotExist:
+            return JsonResponse({"error": f"Node with URL {node_url} not found"}, status=404)
+        
+        # Check if the node is enabled
+        if not node.enabled:
+            return JsonResponse({"error": "This node is currently disabled"}, status=403)
+
+        my_author_id = request.user.author.id
+
+        response = requests.get(
+            urljoin(node_url, "authors/"),
+            auth=HTTPBasicAuth(username, password),
+            headers={"Accept": "application/json"},
+            timeout=5
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if isinstance(data, list):
+            remote_authors = data
+        else:
+            remote_authors = data.get("items") or data.get("authors") or []
+
+        # Get IDs of authors already followed or requested
+        requested_ids = set(
+            FollowRequest.objects.filter(follower_id=my_author_id)
+            .values_list("followee__id", flat=True)
+        )
+        followed_ids = set(
+            Follow.objects.filter(follower_id=my_author_id)
+            .values_list("followee__id", flat=True)
+        )
+        blocked_ids = requested_ids.union(followed_ids)
+
+        # Filter out authors already requested or followed
+        filtered_authors = [
+            author for author in remote_authors
+            if author.get("id") not in blocked_ids
+        ]
+
+        print(f"[DEBUG] Returning {len(filtered_authors)} authors after filtering.")
+        return JsonResponse({"authors": filtered_authors})
+
+    except Exception as e:
+        print(f"[ERROR] Failed to fetch authors: {e}")
+        return JsonResponse({"error": str(e)}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def local_follow_finalize(request):
+    """Creates a Follow object and accepted FollowRequest immediately after sending remote follow"""
+    follower = request.user.author
+    data = request.data
+    followee_id = data.get("followee_id")
+    summary = data.get("summary", "")
+
+    if not followee_id:
+        return Response({"error": "Missing followee_id"}, status=400)
+
+    author, _ = Author.objects.get_or_create(
+        id=followee_id,
+        defaults={
+            "displayName": data.get("displayName", "Unknown"),
+            "host": data.get("host", ""),
+            "github": data.get("github", ""),
+            "profileImage": data.get("profileImage", ""),
+            "page": data.get("page", "")
+        }
+    )
+
+    Follow.objects.get_or_create(follower_id=follower.id, followee=author)
+
+    FollowRequest.objects.update_or_create(
+        follower_id=follower.id,
+        followee=author,
+        defaults={"status": "accepted", "summary": summary}
+    )
+
+    return Response({"message": "Follow stored locally as accepted."})
 
 
 class FollowersListView(APIView):
@@ -18,7 +124,7 @@ class FollowersListView(APIView):
     
     def get(self, request, author_id):
         author_id = unquote(author_id)
-        expected_author_id = f"{settings.HOST}api/authors/{author_id}"
+        expected_author_id = f"http://{request.get_host()}/social/api/authors/{author_id}"
         author = get_object_or_404(Author, id=expected_author_id)
         followers = Follow.objects.filter(followee=author)
         
@@ -43,7 +149,7 @@ class FollowersListView(APIView):
         Approves a follow request by adding the author from the JSON body to the followers list.
         """
         author_id = unquote(author_id)
-        expected_author_id = f"{settings.HOST}api/authors/{author_id}"
+        expected_author_id = f"http://{request.get_host()}/social/api/authors/{author_id}"
 
         print(f"Approving follow request for: {expected_author_id}")
 
@@ -88,7 +194,7 @@ class FollowersListView(APIView):
         The follower ID is expected in the request body.
         """
         author_id = unquote(author_id)
-        expected_author_id = f"{settings.HOST}api/authors/{author_id}"
+        expected_author_id = f"http://{request.get_host()}/social/api/authors/{author_id}"
 
         print(f" Removing follower for: {expected_author_id}")
 
@@ -123,7 +229,7 @@ class FollowerDetailView(APIView):
         """
         author_id = unquote(author_id)
         follower_fqid = unquote(follower_fqid)
-        expected_author_id = f"{settings.HOST}api/authors/{author_id}"
+        expected_author_id = f"http://{request.get_host()}/social/api/authors/{author_id}"
 
         print(f" Checking if {expected_author_id} follows {follower_fqid}")
 
@@ -138,29 +244,38 @@ class FollowerDetailView(APIView):
 
 
 def follow_view(request):
-    """Shows a list of authors to follow, excluding those with pending requests"""
+    """Shows a list of authors to follow, excluding those already requested and from other nodes"""
 
     if not hasattr(request.user, 'author'):
-        return redirect('social:register')  # Redirect if the user has no author profile
+        return redirect('social:register')
 
-    my_author = request.user.author  # Get the logged-in author's profile
+    my_author = request.user.author
+    self_host = get_base_url(request)  # e.g., http://localhost:8000
 
-    # Get all authors the user has already sent a follow request to
+    # Get IDs of authors already followed or requested
     requested_authors = FollowRequest.objects.filter(
         follower_id=my_author.id
-    ).values_list('followee__id', flat=True)  # Extract followee IDs
+    ).values_list('followee__id', flat=True)
 
-    # Exclude the logged-in user and authors with pending requests
-    authors = Author.objects.exclude(id=my_author.id).exclude(id__in=requested_authors)
+    # Filter only local authors (same host)
+    authors = Author.objects.filter(
+        host__startswith=self_host
+    ).exclude(
+        id=my_author.id
+    ).exclude(
+        id__in=requested_authors
+    )
 
-    # Print final authors list
-    print(f" Available Authors to Follow: {[author.displayName for author in authors]}")
+    print(f"[DEBUG] Authors on host '{self_host}': {[a.displayName for a in authors]}")
+    print(request.get_host())
+
+    nodes = Node.objects.filter(enabled=True).exclude(base_url__contains=request.get_host())
 
     return render(request, 'social/follow.html', {
         'authors': authors,
-        'my_author': my_author, 
+        'my_author': my_author,
+        'nodes': nodes
     })
-
 
 
 
@@ -201,26 +316,17 @@ def following_view(request):
         return redirect('social:register')  # Redirect if no author profile
 
     my_author = request.user.author  # Get logged-in author's profile
-    my_author_id = my_author.id  #  Full author ID
+    my_author_id = my_author.id  # Full author ID
 
-    #  Find authors the user is following from the `Follow` table
-    following_entries = Follow.objects.filter(follower_id=my_author_id)
+    #  Find authors the user is following from the `Follow` table and get their author objects
+    following_entries = Follow.objects.filter(follower_id=my_author_id).select_related('followee')
 
-    following_authors = []
-    for follow in following_entries:
-        try:
-            response = requests.get(follow.followee.id, headers={"Content-Type": "application/json"})
-            response.raise_for_status()
-            author_data = response.json()
-            following_authors.append(author_data)
-        except requests.exceptions.RequestException as e:
-            print(f" Error fetching author {follow.followee.id}: {e}")
+    following_authors = [follow.followee for follow in following_entries]  # Retrieve author objects
 
     return render(request, "social/following.html", {
         "my_author_id": my_author_id,
         "following_authors": following_authors,  # List of followed authors
     })
-
 
 def unfollow_view(request):
     """Handles unfollowing an author by deleting the follow object in the database."""
@@ -255,43 +361,24 @@ def unfollow_view(request):
 
 
 def friends_view(request):
-    """Shows a list of friends (mutual followers) of the logged-in user"""
+    """Shows a list of friends (mutual followers) of the logged-in user."""
 
     #  Get logged-in user
     if not hasattr(request.user, 'author'):
         return redirect('social:register')  # Redirect to register if no author profile
 
-    my_author = request.user.author
+    my_author = request.user.author  # Get logged-in author's profile
     my_author_id = my_author.id
 
     print(f"Checking friends for: {my_author.displayName} ({my_author_id})")
 
-    # Get people I follow
-    following_ids = set(Follow.objects.filter(follower_id=my_author_id).values_list("followee_id", flat=True))
+    # Use the `friends` property from the `Author` model
+    friends = my_author.friends.all()  # QuerySet of mutual followers
 
-    #  Get people who follow me
-    followers_ids = set(Follow.objects.filter(followee_id=my_author_id).values_list("follower_id", flat=True))
-
-    #  Find mutual followers (friends)
-    friends_ids = following_ids.intersection(followers_ids)
-
-    #  Fetch full author details for friends
-    friends = []
-    for friend_id in friends_ids:
-        try:
-            response = requests.get(friend_id, headers={"Content-Type": "application/json"})
-            response.raise_for_status()
-            friend_data = response.json()
-            friends.append(friend_data)
-        except requests.exceptions.RequestException as e:
-            print(f" Error fetching friend details for {friend_id}: {e}")
-
-    print(f" Found {len(friends)} friends")
+    print(f"Found {friends.count()} friends")
 
     # Render `friends.html` and pass the friends list
     return render(request, "social/friends.html", {
         "my_author": my_author,
         "friends": friends
     })
-
-
