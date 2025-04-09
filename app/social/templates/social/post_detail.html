@@ -56,11 +56,30 @@
         </div>
         
      
-        <p class="text-muted text-center">
-            <strong>By:</strong> <a  href="{{ post.author.page }}"><span class="fw-semibold">{{ post.author.displayName }}</span><a> &bull;
-            <strong>Posted on:</strong> {{ post.published|date:"M d, Y" }}
-        </p>
-
+        <!-- Author info with profile picture -->
+        <div class="d-flex justify-content-center align-items-center mb-3">
+            <div class="d-flex align-items-center">
+                <!-- Author Profile Picture -->
+                <div class="me-3">
+                {% if post.author.profileImage %}
+                    <img src="{{ post.author.profileImage }}" class="rounded-circle" width="50" height="50" alt="{{ post.author.displayName }}">
+                {% else %}
+                    <div class="rounded-circle bg-secondary d-flex align-items-center justify-content-center text-white" style="width: 50px; height: 50px;">
+                        <i class="bi bi-person-fill fs-4"></i>
+                    </div>
+                {% endif %}
+                </div>
+                <div>
+                    <p class="text-muted mb-0">
+                        <strong>By:</strong> 
+                        <a href="{% if current_host in post.author.id %}{{ post.author.page }}{% else %}/social/remote-authors/{{ post.author.id|urlencode }}{% endif %}">
+                            <span class="fw-semibold">{{ post.author.displayName }}</span>
+                        </a> &bull;
+                        <strong>Posted on:</strong> {{ post.published|date:"M d, Y" }}
+                    </p>
+                </div>
+            </div>
+        </div>
         <p class="lead mt-3 text-center text-secondary">{{ post.description }}</p>
 
         <div class="mt-3">
@@ -136,13 +155,14 @@
         <!-- Like and Comment section -->
         <div class="card-footer mt-4">
             <div class="d-flex justify-content-between">
-                <div class="like-section" data-post-id="{{ post.internal_id }}" data-author-id="{{ post.author.id }}">
-                  <button class="btn btn-link text-decoration-none" onclick="handleLike('{{ post.author.id }}', '{{ post.internal_id }}')">
-                    <i class="bi bi-hand-thumbs-up{% if post.is_liked %}-fill{% endif %}"></i>
-                    <span class="like-text">Like</span>
-                    <span class="like-count" id="like-count-{{ post.internal_id }}">{{ post.likes.count }}</span>
-                  </button>
-                </div>
+            <div class="like-section" data-post-id="{{ post.internal_id }}" data-author-id="{{ post.author.id }}" data-fqid="{{ post.id }}">
+                <button class="btn btn-link text-decoration-none" onclick="handleLike('{{ post.author.id }}', '{{ post.internal_id }}')">
+                <i class="bi bi-hand-thumbs-up{% if post.is_liked %}-fill{% endif %}"></i>
+                <span class="like-text">Like</span>
+                <span class="like-count" id="like-count-{{ post.internal_id }}">{{ post.likes.count }}</span>
+                </button>
+            </div>
+  
                 <button class="btn btn-link text-decoration-none" 
                         onclick="toggleCommentSection('{{ post.internal_id }}')" 
                         type="button">
@@ -152,7 +172,12 @@
             </div>
 
             <!-- Comment section -->
-            <div id="comment-section-{{ post.internal_id }}" class="comment-section mt-3" style="display: none;">
+            <div id="comment-section-{{ post.internal_id }}" 
+            class="comment-section mt-3" 
+            data-post-id="{{ post.internal_id }}" 
+            data-author-id="{{ post.author.id }}" 
+            data-fqid="{{ post.id }}"
+            style="display: none;">
                 <!-- Comment form -->
                 <form onsubmit="handleComment(event, '{{ post.author.id }}', '{{ post.internal_id }}', '{{post.id}}')" class="comment-form mb-3">
                     {% csrf_token %}
@@ -167,14 +192,30 @@
 
                 <div class="comments-list">
                     {% for comment in post.comments.all %}
-                    <div class="comment mb-2 border-bottom pb-2" id="comment-{{ comment.id }}">
+                    <div class="comment mb-2 border-bottom pb-2" id="comment-{{ comment.id }}" data-comment-id="{{ comment.id }}"       data-post-fqid="{{ post.id }}">
                         <div class="d-flex justify-content-between align-items-start">
-                            <div>
-                                <strong class="me-2">{{ comment.author.displayName }}</strong>
-                                <small class="text-muted">{{ comment.published|date:"M d, Y" }}</small>
+                            <div class="d-flex align-items-start">
+                                    <!-- Comment Author Profile Picture -->
+                                <div class="me-2">
+                                    {% if comment.author.profileImage %}
+                                        <img src="{{ comment.author.profileImage }}" class="rounded-circle" width="32" height="32" alt="{{ comment.author.displayName }}">
+                                    {% else %}
+                                        <div class="rounded-circle bg-secondary d-flex align-items-center justify-content-center text-white" style="width: 32px; height: 32px;">
+                                            <i class="bi bi-person-fill"></i>
+                                        </div>
+                                    {% endif %}
+                                </div>
+                                <div>
+                                    <!-- Clickable comment author name -->
+                                    <a href="{% if current_host in comment.author.id %}{{ comment.author.page }}{% else %}/social/remote-authors/{{ comment.author.id|urlencode }}{% endif %}" class="text-decoration-none">
+                                        <strong class="me-2">{{ comment.author.displayName }}</strong>
+                                    </a>
+                                    <small class="text-muted">{{ comment.published|date:"M d, Y" }}</small>
+                                    <p class="mb-1">{{ comment.comment }}</p>
+                                </div>
                             </div>
                             <button class="btn btn-link text-decoration-none p-0" 
-                                onclick="handleCommentLike(this, '{{ post.author.id }}', '{{ post.internal_id }}', '{{ comment.id }}')">
+                                onclick="handleCommentLike(this, '{{ post.author.id }}', '{{ post.id }}', '{{ comment.id }}')">
                                 <i class="bi bi-hand-thumbs-up{% if comment.is_liked %}-fill{% endif %}"></i>
                                 <span class="like-count">
                                     {% with like_count=comment.get_likes_count %}
@@ -183,7 +224,6 @@
                                 </span>
                             </button>
                         </div>
-                        <p class="mb-1">{{ comment.comment }}</p>
                     </div>
                     {% endfor %}
                 </div>
@@ -205,8 +245,53 @@
     function setupLikeButtonCheck(currentUser, postId, postSerial) {
         document.addEventListener('DOMContentLoaded', () => {
             initializeLikeButton(currentUser, postId, postSerial);
+            initializeCommentLikes();
         });
     }
+    // Function to initialize comment like buttons
+    function initializeCommentLikes() {
+        // Get all comment elements
+        const commentElements = document.querySelectorAll('.comment');
+        console.log("checking comment liked")
+        
+        commentElements.forEach(async (commentElement) => {
+            const commentId = commentElement.getAttribute('data-comment-id');
+            if (!commentId) return;
+            
+            const likeButton = commentElement.querySelector('.btn-link');
+            if (!likeButton) return;
+            
+            try {
+                // Call the API to check if this comment is liked
+                const response = await fetch(`/social/api/comments/${commentId}/liked/`, {
+                    method: 'GET',
+                    headers: {
+                        'X-CSRFToken': getCookie('csrftoken'),
+                        'Accept': 'application/json'
+                    },
+                    credentials: 'same-origin'
+                });
+                
+                if (response.ok) {
+                    const data = await response.json();
+                    const likeIcon = likeButton.querySelector('i');
+                    
+                    // Update the icon based on like status
+                    if (data.liked) {
+                        console.log("Got liked")
+                        likeIcon.classList.remove('bi-hand-thumbs-up');
+                        likeIcon.classList.add('bi-hand-thumbs-up-fill');
+                    } else {
+                        likeIcon.classList.remove('bi-hand-thumbs-up-fill');
+                        likeIcon.classList.add('bi-hand-thumbs-up');
+                    }
+                }
+            } catch (error) {
+                console.error(`Error checking like status for comment ${commentId}:`, error);
+            }
+        });
+    }
+
 
     async function initializeLikeButton(currentUser, postId, postSerial) {
         console.log(currentUser.author)
@@ -263,28 +348,55 @@
 {% endblock %}
 
 <script>
+    function showCopyBox(text) {
+        const input = document.createElement("input");
+        input.value = text;
+        input.style.position = "fixed";
+        input.style.top = "10px";
+        input.style.left = "50%";
+        input.style.transform = "translateX(-50%)";
+        input.style.padding = "5px";
+        input.style.border = "1px solid #ccc";
+        input.style.borderRadius = "5px";
+        input.style.zIndex = "1000";
+        input.readOnly = true;
+
+        document.body.appendChild(input);
+        input.select();
+
+        // Show a tooltip-like message
+        alert("Clipboard not supported. Manually copy the link from the input box.");
+
+        // Automatically remove the input box after 5 seconds
+        setTimeout(() => {
+            document.body.removeChild(input);
+        }, 5000);
+    }
+
     // Function to copy image link to clipboard
     function copyImageLink(postId, authorHost) {
-        // Ensure we have the base URL from the author's host
         const baseUrl = authorHost.endsWith('/') ? authorHost.slice(0, -1) : authorHost;
-        
-        // Build the URL for the image endpoint
-        // Use the part before "/authors/" as the base URL for the /posts/ endpoint
         const apiBaseUrl = baseUrl.split('/api/')[0];
         const encodedPostId = encodeURIComponent(postId);
         const imageUrl = `${apiBaseUrl}/posts/${encodedPostId}/image`;
-        
-        // Copy to clipboard
-        navigator.clipboard.writeText(imageUrl)
-            .then(() => {
-                // Show success toast
-                const toast = new bootstrap.Toast(document.getElementById('linkToast'));
-                toast.show();
-            })
-            .catch(err => {
-                console.error('Could not copy text: ', err);
-                alert('Failed to copy link to clipboard');
-            });
+
+        // Try copying to clipboard
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(imageUrl)
+                .then(() => {
+                    // Show success toast
+                    const toast = new bootstrap.Toast(document.getElementById('linkToast'));
+                    toast.show();
+                })
+                .catch((err) => {
+                    console.error("Clipboard copy failed, falling back to input box: ", err);
+                    showCopyBox(imageUrl);
+                });
+        } else {
+            // Clipboard API not supported, use fallback
+            console.warn("Clipboard API not available, using input box fallback.");
+            showCopyBox(imageUrl);
+        }
     }
 
 
@@ -294,13 +406,46 @@
             console.log('Raw Post ID:', postId);
             
             // Extract numeric author ID from the URL or use as-is
-            const authorNumber = authorId.includes('/authors/') 
+            let authorNumber = authorId.includes('/authors/') 
                 ? authorId.split('/authors/')[1].split('/')[0] 
                 : authorId;
             
             console.log('Extracted Author Number:', authorNumber);
             
-            const apiUrl = `/social/api/authors/${authorNumber}/posts/${postId}/like/`;
+            if(authorNumber[0] === '/'){
+                authorNumber = authorNumber.slice(1);
+            }
+
+            // Get current domain for comparison
+            const currentHost = window.location.origin;
+            
+            // Check if the post is from our local node or a remote node
+            // Get the fully qualified post ID either from a data attribute or other source
+            const postElement = document.querySelector(`[data-post-id="${postId}"]`);
+            const postFqid = postElement ? postElement.getAttribute('data-fqid') || '' : '';
+            
+            // Determine if post is from our node or foreign
+            const isLocalPost = postFqid.includes(currentHost) || 
+                            !postFqid.includes('http') || 
+                            authorId.includes(currentHost);
+                            
+            console.log("Post analysis for like:", {
+                postFqid,
+                authorId,
+                currentHost,
+                isLocalPost
+            });
+
+            let apiUrl;
+            
+            if (isLocalPost) {
+                // Local post - use the regular like endpoint
+                apiUrl = `/social/api/authors/${authorNumber}/posts/${postId}/like/`;
+            } else {
+                // Foreign post - use the endpoint that will forward to foreign inbox
+                apiUrl = `/social/api/send-like-to-inbox/`;
+            }
+            
             console.log('Making request to:', apiUrl);
 
             const likeButton = document.querySelector(`[data-post-id="${postId}"]`);
@@ -315,15 +460,19 @@
                     'Accept': 'application/json'
                 },
                 credentials: 'same-origin',
-                body: JSON.stringify({}) // Empty body
+                body: JSON.stringify({
+                    // For remote likes, include the full post info
+                    postFqid: postFqid || '',
+                    authorFqid: authorId
+                })
             });
 
             console.log('Response status:', response.status);
 
-            const data = await response.json();
-            console.log('Full Response Data:', data);
-            
             if (response.ok) {
+                const data = await response.json();
+                console.log('Full Response Data:', data);
+                
                 if (data.action === 'liked') {
                     likeIcon.classList.remove('bi-hand-thumbs-up');
                     likeIcon.classList.add('bi-hand-thumbs-up-fill');
@@ -336,15 +485,19 @@
                     likeCount.textContent = data.like_count;
                 }
             } else {
-                console.error('Error response:', data);
-                // Additional error logging
-                console.error('Error Details:', {
-                    status: response.status,
-                    responseData: data
-                });
+                try {
+                    const errorData = await response.json();
+                    console.error('Error response:', errorData);
+                    console.error('Error Details:', {
+                        status: response.status,
+                        responseData: errorData
+                    });
+                } catch (jsonError) {
+                    console.error('Error parsing error response:', jsonError);
+                }
             }
         } catch (error) {
-            console.error('Catch Block Error:', error);
+            console.error('Like operation error:', error);
         }
     }
 
@@ -368,22 +521,71 @@
         commentSection.style.display = commentSection.style.display === 'none' ? 'block' : 'none';
     }
 
-    async function handleComment(event, authorId, postId, postHost) {
+    async function handleComment(event, authorId, postId, postFqid) {
         event.preventDefault();
-        // THIS FUNCTION DOES NOT GET CALLED WHEN YOU CLICK POST FOR A NEW COMMENT
+        
         try {
             const commentInput = document.getElementById(`comment-input-${postId}`);
             const commentText = commentInput.value.trim();
+            console.log("received post fwid:", postId)
             
             if (!commentText) return;
 
             // Extract numeric author ID
-            const authorNumber = authorId.includes('/authors/') 
+            let authorNumber = authorId.includes('/authors/') 
                 ? authorId.split('/authors/')[1].split('/')[0] 
                 : authorId;
             
-            const apiUrl = `/social/api/authors/${authorNumber}/posts/${postId}/comments/`;
+            if(authorNumber[0] === '/'){
+                authorNumber = authorNumber.slice(1);
+            }
+
+            // Get current domain for comparison
+            const currentHost = window.location.origin;
             
+            // Determine if post is from our node or foreign
+            const isLocalPost = postFqid.includes(currentHost) || 
+                            !postFqid.includes('http'); // Simple check for local IDs that don't have full URLs
+            
+            console.log("Post analysis:", {
+                postFqid,
+                currentHost,
+                isLocalPost
+            });
+            
+            let apiUrl;
+            let requestBody;
+            
+            if (isLocalPost) {
+                // For local posts - directly create comment object using a simplified endpoint
+                apiUrl = `/social/api/create-local-comment/`;
+                
+                requestBody = {
+                    authorId: authorNumber,
+                    postId: postId,
+                    postFqid: postFqid,
+                    comment: commentText,
+                    contentType: "text/markdown"
+                };
+                
+                console.log("Creating local comment via:", apiUrl);
+            } else {
+                // For foreign posts - use our special endpoint to handle foreign inbox sending
+                apiUrl = `/social/api/send-comment-to-inbox/`;
+                
+                requestBody = {
+                    postFqid: postFqid,
+                    comment: commentText,
+                    contentType: "text/markdown",
+                    author: {
+                        id: `${window.location.origin}/social/api/authors/${authorNumber}`
+                    }
+                };
+                
+                console.log("Sending foreign comment to:", apiUrl);
+            }
+            
+            // Make the request
             const response = await fetch(apiUrl, {
                 method: 'POST',
                 headers: {
@@ -392,86 +594,23 @@
                     'Accept': 'application/json'
                 },
                 credentials: 'same-origin',
-                body: JSON.stringify({ 
-                    comment: commentText,  
-                    contentType: "text/markdown" 
-                })
+                body: JSON.stringify(requestBody)
             });
-
-            console.log('Response status:', response.status);
             
-            if (response.ok) {
-                const data = await response.json();
-                console.log('Comment Response:', data);
-                
-                const commentsList = document.querySelector('.comments-list');
-                const newComment = createCommentElement(data);
-                commentsList.insertAdjacentHTML('beforeend', newComment);
-                
-                commentInput.value = '';
-                
-                const commentCount = document.getElementById(`comment-count-${postId}`);
-                commentCount.textContent = parseInt(commentCount.textContent) + 1;
-            } else {
-                // Handle error response
-                const errorData = await response.json();
-                console.error('Error adding comment:', errorData);
-            }
+            // Process response
+             await handleCommentResponse(response, commentInput, postId);
+            
         } catch (error) {
             console.error('Error posting comment:', error);
+            alert('Failed to post comment. See console for details.');
         }
     }
 
-    async function handleComment(event, authorId, postId, postFqid) {
+    async function handleCommentResponse(response, commentInput, postId) {
+        console.log('Response status:', response.status);
         
-        event.preventDefault();
-        
-        try {
-            const commentInput = document.getElementById(`comment-input-${postId}`);
-            const commentText = commentInput.value.trim();
-            
-            if (!commentText) return;
-
-            // Extract numeric author ID
-            const authorNumber = authorId.includes('/authors/') 
-                ? authorId.split('/authors/')[1].split('/')[0] 
-                : authorId;
-            
-            const apiUrl = `/social/api/authors/${authorNumber}/posts/${postId}/comments/`;
-            
-            // debug
-            console.log("Sending comment with data:", {
-                postFqid: postFqid,
-                comment: commentText,
-                contentType: "text/markdown",
-                author: {
-                    id: `${window.location.origin}/social/api/authors/${authorNumber}`
-                }
-            });
-
-            // This is what's missing - you need to include author information
-            const response = await fetch(apiUrl, {
-                method: 'POST',
-                headers: {
-                    'X-CSRFToken': getCookie('csrftoken'),
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json'
-                },
-                credentials: 'same-origin',
-                body: JSON.stringify({ 
-                    postFqid: postFqid,
-                    comment: commentText,  
-                    contentType: "text/markdown",
-                    author: {
-                        // Include the current user's author ID
-                        id: `${window.location.origin}/social/api/authors/${authorNumber}`
-                    }
-                })
-            });
-
-            console.log('Response status:', response.status);
-            
-            if (response.ok) {
+        if (response.ok) {
+            try {
                 const data = await response.json();
                 console.log('Comment Response:', data);
                 
@@ -482,51 +621,211 @@
                 commentInput.value = '';
                 
                 const commentCount = document.getElementById(`comment-count-${postId}`);
-                commentCount.textContent = parseInt(commentCount.textContent) + 1;
-            } else {
-                // Handle error response
+                if (commentCount) {
+                    commentCount.textContent = parseInt(commentCount.textContent || '0') + 1;
+                }
+            } catch (error) {
+                console.error('Error parsing comment response:', error);
+            }
+        } else {
+            // Handle error response
+            try {
                 const errorData = await response.json();
                 console.error('Error adding comment:', errorData);
+                alert(`Failed to add comment: ${errorData.error || 'Unknown error'}`);
+            } catch (e) {
+                console.error('Error parsing error response:', e);
+                alert('Failed to add comment. See console for details.');
             }
-        } catch (error) {
-            console.error('Error posting comment:', error);
         }
     }
 
     function createCommentElement(comment) {
+        // Format the date - handle both string dates and Date objects
+        const publishDate = comment.published ? 
+            (typeof comment.published === 'string' ? 
+                new Date(comment.published) : comment.published) : 
+            new Date();
+        
+        const formattedDate = publishDate.toLocaleDateString('en-US', {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric'
+        });
+        
+        // Extract the displayName safely
+        const displayName = comment.author?.displayName || 'Unknown User';
+        
+        // Extract IDs safely for the like button
+        const authorId = comment.author?.id || '';
+        const postId = comment.post?.split('/').pop() || '';
+        const commentId = comment.id?.split('/').pop() || comment.id || '';
+        
+        // Get the post's FQID from the main post element
+        const postElement = document.querySelector(`[data-post-id="${postId}"]`);
+        const postFqid = postElement ? postElement.getAttribute('data-fqid') || '' : '';
+        
+        // Create profile picture HTML
+        let profilePicHtml = '';
+        if (comment.author?.profileImage) {
+            profilePicHtml = `<img src="${comment.author.profileImage}" class="rounded-circle" width="32" height="32" alt="${displayName}">`;
+        } else {
+            profilePicHtml = `<div class="rounded-circle bg-secondary d-flex align-items-center justify-content-center text-white" style="width: 32px; height: 32px;">
+                <i class="bi bi-person-fill"></i>
+            </div>`;
+        }
+        
         return `
-            <div class="comment mb-2 border-bottom pb-2">
+            <div class="comment mb-2 border-bottom pb-2" id="comment-${commentId}" data-comment-id="${commentId}" data-post-fqid="${postFqid}">
                 <div class="d-flex justify-content-between align-items-start">
-                    <div>
-                        <strong class="me-2">${comment.author.displayName}</strong>
-                        <small class="text-muted">${new Date(comment.published).toLocaleDateString()}</small>
+                    <div class="d-flex align-items-start">
+                        <div class="me-2">
+                            ${profilePicHtml}
+                        </div>
+                        <div>
+                            <strong class="me-2">${displayName}</strong>
+                            <small class="text-muted">${formattedDate}</small>
+                            <p class="mb-1">${comment.comment}</p>
+                        </div>
                     </div>
                     <button class="btn btn-link text-decoration-none p-0" 
-                            onclick="handleCommentLike(this, '${comment.author.id}', '${comment.post.split('/').pop() || comment.post}', '${comment.id}')">
+                            onclick="handleCommentLike(this, '${authorId}', '${postFqid}', '${commentId}')">
                         <i class="bi bi-hand-thumbs-up"></i>
-                        <span class="like-count">{{ comment.like_count }}</span>
+                        <span class="like-count">0</span>
                     </button>
                 </div>
-                <p class="mb-1">${comment.comment}</p>
             </div>
         `;
     }
+    function getCookie(name) {
+        let cookieValue = null;
+        if (document.cookie && document.cookie !== '') {
+            const cookies = document.cookie.split(';');
+            for (let i = 0; i < cookies.length; i++) {
+                const cookie = cookies[i].trim();
+                if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                    cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                    break;
+                }
+            }
+        }
+        return cookieValue;
+    }
     async function handleCommentLike(buttonElement, authorId, postId, commentId) {
         try {
+            console.log("Raw input values:", { authorId, postId, commentId });
+            
             // Extract numeric author ID from the URL
-            const authorNumber = authorId.includes('/authors/') 
+            let authorNumber = authorId.includes('/authors/') 
                 ? authorId.split('/authors/')[1].split('/')[0] 
                 : authorId;
+
+            if(authorNumber[0] === '/'){
+                authorNumber = authorNumber.slice(1);
+            }
             
             // Use the UUID part only to simplify the URL
             const commentUUID = commentId.split('/').pop();
             
-            const apiUrl = `/social/api/authors/${authorNumber}/posts/${postId}/comments/${commentUUID}/like/`;
+            // Get current domain for comparison
+            const currentHost = window.location.origin;
+            const currentDomain = currentHost.replace(/^https?:\/\//, '').split(':')[0];
+            
+            // DIRECT DOMAIN CHECK - Explicitly extract and compare domains
+            let isLocalPost = true; // Default to local
+            
+            // Extract domain from author ID if it exists
+            if (authorId.includes('//')) {
+                const authorDomain = authorId.match(/\/\/([^\/]+)/);
+                if (authorDomain && authorDomain[1]) {
+                    const domain = authorDomain[1].split(':')[0]; // Remove port if present
+                    
+                    // If domains don't match, it's remote
+                    if (domain !== currentDomain) {
+                        console.log(`⚠️ Remote author detected! Domain: ${domain} (current: ${currentDomain})`);
+                        isLocalPost = false;
+                    }
+                }
+            }
+            
+            // Second check: Look for IP addresses or domain names that differ from ours
+            if (isLocalPost && authorId) {
+                // Match IP addresses or domain-like strings
+                const domainOrIpPattern = /\b(?:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}|[a-z0-9][-a-z0-9]*\.[a-z0-9][-a-z0-9.]*[a-z0-9])\b/gi;
+                const matches = authorId.match(domainOrIpPattern);
+                
+                if (matches) {
+                    // Check if any of these domains/IPs are NOT our current domain
+                    const isRemote = matches.some(domain => {
+                        const notCurrent = domain !== currentDomain && domain !== window.location.hostname;
+                        if (notCurrent) {
+                            console.log(`⚠️ Remote domain/IP detected: ${domain}`);
+                        }
+                        return notCurrent;
+                    });
+                    
+                    if (isRemote) {
+                        isLocalPost = false;
+                    }
+                }
+            }
+            
+            // Only if both checks above failed, fall back to the original logic
+            if (isLocalPost) {
+                // First look for post FQID in the comment element itself
+                const commentElement = buttonElement.closest('.comment');
+                let postFqid = commentElement ? commentElement.getAttribute('data-post-fqid') || '' : '';
+                
+                // If not found in the comment, try to get from the post element as fallback
+                if (!postFqid) {
+                    const postElement = document.querySelector(`[data-post-id="${postId}"]`);
+                    postFqid = postElement ? postElement.getAttribute('data-fqid') || '' : '';
+                }
+                
+                // Determine if the comment belongs to a local or foreign post using original logic
+                isLocalPost = postFqid.includes(currentHost) || 
+                            !postFqid.includes('http') || 
+                            authorId.includes(currentHost);
+                            
+                console.log("Fallback logic used:", {
+                    postFqid,
+                    isLocalPost
+                });
+            }
+            
+            // Log final decision
+            console.log("%cFinal comment like determination: " + 
+                        (isLocalPost ? "LOCAL" : "REMOTE"), 
+                        `background: ${isLocalPost ? '#d1e7dd' : '#f8d7da'}; 
+                        color: ${isLocalPost ? '#0f5132' : '#842029'}; 
+                        padding: 3px 5px; 
+                        border-radius: 3px;`);
+            
+            let apiUrl;
+            
+            if (isLocalPost) {
+                // Local comment like - use regular endpoint
+                //apiUrl = `/social/api/authors/${authorNumber}/posts/${postId}/comments/${commentUUID}/like/`;
+                apiUrl = `/social/api/send-comment-like-to-inbox/`;
+            } else {
+                console.log("Sending comment-like to inbox");
+                // Foreign comment like - use endpoint that will forward to foreign inbox
+                apiUrl = `/social/api/send-comment-like-to-inbox/`;
+            }
+            
             console.log('Making request to:', apiUrl);
 
             const likeIcon = buttonElement.querySelector('i');
             const likeCount = buttonElement.querySelector('.like-count');
             
+            // Always include all IDs for endpoint processing
+            // This way the backend has everything it needs regardless of endpoint
+            const requestBody = {
+                postFqid: postId,
+                authorFqid: authorId,
+                commentFqid: commentId
+            };
+            
             const response = await fetch(apiUrl, {
                 method: 'POST',
                 headers: {
@@ -534,7 +833,8 @@
                     'Content-Type': 'application/json',
                     'Accept': 'application/json'
                 },
-                credentials: 'same-origin'
+                credentials: 'same-origin',
+                body: JSON.stringify(requestBody)
             });
 
             console.log('Response status:', response.status);

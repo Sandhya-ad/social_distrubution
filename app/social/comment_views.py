@@ -1,5 +1,6 @@
 from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, authentication_classes
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.response import Response
 from .models import Post, Author, Comment, Node
 from .serializers import CommentSerializer
@@ -7,8 +8,15 @@ from django.shortcuts import get_object_or_404
 from rest_framework.views import APIView
 from django.http import Http404
 import requests
+import uuid
+from datetime import datetime
+from .authentication import NodeBasicAuthentication
+from .distribution_utils import distribute_comments
+import traceback
+
 
 @api_view(['GET', 'POST'])
+@authentication_classes([NodeBasicAuthentication, SessionAuthentication])
 def get_post_comments(request, author_id, post_serial):
     """
     Get all comments for a specific post or add a new comment
@@ -17,14 +25,15 @@ def get_post_comments(request, author_id, post_serial):
         # Construct the full post ID URL
 
         post_id = f"http://{request.get_host()}/social/api/authors/{author_id}/posts/{post_serial}"
+        
         #post_id = f"http://localhost:8000/social/api/authors/{author_id}/posts/{post_serial}"
         print("Post id is,", post_id)
 
-        post_fqid = request.data.get('postFqid', '')
-        print("fqid is")
-        print(post_fqid)
+        if request.data.get('postFqid', ''):
+            print("re-assigning post_id to attached fqid")
+            post_id = request.data.get('postFqid', '')
 
-        post = Post.objects.get(id=post_fqid)
+        post = Post.objects.get(id=post_id)
         print(post)
 
         # Might also need to use post_fqid in the future, idk
@@ -60,6 +69,7 @@ def get_post_comments(request, author_id, post_serial):
             
             # Try to get the author, or create a new one if it's a remote author
             try: 
+                print(f"request user {request.user}")
                 author = Author.objects.get(user=request.user)
             except Author.DoesNotExist:
                 # For remote authors, might want to create a placeholder
@@ -75,7 +85,7 @@ def get_post_comments(request, author_id, post_serial):
                 'author': author,
                 'comment': request.data.get('comment', ''),
                 'contentType': request.data.get('contentType', 'text/markdown'),
-                'post': post_fqid,
+                'post': post_id,
                 # The ID will be generated automatically in the model's save method
             }
             
@@ -95,16 +105,216 @@ def get_post_comments(request, author_id, post_serial):
         return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
 
+@api_view(['POST'])
+def create_local_comment(request):
+    """
+    Create a comment directly for a local post without making additional API requests
+    Also distributes the comment to remote followers
+    """
+    try:
+        # Get data from request
+        data = request.data
+        author_id = data.get('authorId')
+        post_id = data.get('postId')
+        post_fqid = data.get('postFqid')
+        comment_text = data.get('comment')
+        content_type = data.get('contentType', 'text/markdown')
+        
+        if not all([author_id, post_id, comment_text]):
+            return Response(
+                {"error": "Missing required fields"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        # Get the current user's author object
+        current_author = Author.objects.get(user=request.user)
+        
+        # Get the post (it should exist since it's a local post)
+        try:
+            post = Post.objects.get(id=post_fqid)
+        except Post.DoesNotExist:
+            # Try to get by internal ID if FQID fails
+            try:
+                post = Post.objects.get(internal_id=post_id)
+            except Post.DoesNotExist:
+                return Response(
+                    {"error": "Post not found"},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+        
+        # Create the comment
+        comment = Comment.objects.create(
+            post=post_fqid or post.id,
+            author=current_author,
+            comment=comment_text,
+            contentType=content_type
+        )
+        
+        # Distribute the comment to the post author's inbox if it's not the same as the commenter
+        if post.author.id != current_author.id:
+            try:
+                comment_to_inbox(post, comment, current_author)
+            except Exception as e:
+                print(f"Error sending comment to inbox: {str(e)}")
+        
+        # Distribute the comment to followers
+        try:
+            comment_data = {
+                "type": "comment",
+                "author": {
+                    "type": "author", 
+                    "id": current_author.id,
+                    "host": current_author.host,
+                    "displayName": current_author.displayName,
+                    "page": current_author.page,
+                    "github": current_author.github,
+                    "profileImage": current_author.profileImage
+                },
+                "comment": comment.comment,
+                "contentType": comment.contentType,
+                "published": comment.published.isoformat(),
+                "id": comment.id,
+                "post": post.id
+            }
+            
+            distribute_comments(comment, comment_data, post.author.id)
+            print(f"[INFO] Distributed comment to followers of {post.author.displayName}")
+        except Exception as e:
+            print(f"[WARNING] Error distributing comment to followers: {str(e)}")
+            print(traceback.format_exc())
+        
+        # Return comment data for frontend display
+        comment_data = {
+            "id": str(comment.id),
+            "post": post_fqid or post.id,
+            "author": {
+                "id": current_author.id,
+                "displayName": current_author.displayName,
+                "host": current_author.host,
+                "url": current_author.page,
+            },
+            "comment": comment_text,
+            "contentType": content_type,
+            "published": comment.published.isoformat()
+        }
+        
+        return Response(comment_data, status=status.HTTP_201_CREATED)
+        
+    except Exception as e:
+        import traceback
+        print(traceback.format_exc())
+        return Response(
+            {"error": str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+@api_view(['POST'])
+def send_comment_to_inbox_view(request):
+    """
+    Receive comment data from frontend and send it to the appropriate inbox
+    """
+    print("sending comment to inbox")
+    try:
+        # Get data from request
+        data = request.data
+        post_fqid = data.get('postFqid')
+        comment_text = data.get('comment')
+        content_type = data.get('contentType', 'text/markdown')
+        author_id = data.get('author', {}).get('id')
+        
+        if not all([post_fqid, comment_text, author_id]):
+            return Response(
+                {"error": "Missing required fields"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+            
+        # Get current user's author object
+        current_author = Author.objects.get(user=request.user)
+        
+        # Get or fetch the remote post
+        try:
+            # Try to get post from local DB first (if it's cached)
+            post = Post.objects.get(id=post_fqid)
+        except Post.DoesNotExist:
+            # If post doesn't exist locally, create a placeholder
+            post_parts = post_fqid.split('/')
+            post_id = post_parts[-1]
+            author_id = post_parts[-3]
+            author_host = '/'.join(post_parts[:-3])
+            
+            # Get or create remote author
+            author, _ = Author.objects.get_or_create(
+                id=f"{author_host}/authors/{author_id}",
+                defaults={
+                    'host': author_host,
+                    'displayName': 'Remote Author',
+                    'page': f"{author_host}/authors/{author_id}"
+                }
+            )
+            
+            # Create placeholder post
+            post = Post(
+                id=post_fqid,
+                author=author,
+                title="Remote Post",
+                contentType="text/markdown"
+            )
+            post.save()
+        
+        # Create comment object
+        comment = Comment.objects.create(
+            post=post_fqid,
+            author=current_author,
+            comment=comment_text,
+            contentType=content_type
+        )
+        
+        # Send to inbox
+        comment_to_inbox(post, comment, current_author)
+        
+        # Return comment data for frontend display
+        comment_data = {
+            "id": str(comment.id),
+            "post": post_fqid,
+            "author": {
+                "id": current_author.id,
+                "displayName": current_author.displayName,
+                "host": current_author.host,
+                "url": current_author.page,
+            },
+            "comment": comment_text,
+            "contentType": content_type,
+            "published": comment.published.isoformat()
+        }
+        
+        return Response(comment_data, status=status.HTTP_201_CREATED)
+        
+    except Exception as e:
+        import traceback
+        print(traceback.format_exc())
+        return Response(
+            {"error": str(e)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
 def comment_to_inbox(post, comment, author):
     ''' 
     Sends a comment object to the post author's inbox
     '''
+    print("Sending to inbox")
     try:
         author_serial = post.author.id.split('/')[-1]
-        post_node = Node.objects.get(base_url=post.author.host)
+        print(f"POST AUTHOR: {post.author.id}, OTHER AUTHOR: {author.id}")
+        print(f"CURRENT AUTHOR HOST: {post.author.id}, AUTHOR SERIAL: {author_serial}")
+        print(f"post.author.host is {post.author.host}")
+        if post.author.host[-1] != "/":
+            post_node = Node.objects.get(base_url=post.author.host+'/')
+        else:
+            post_node = Node.objects.get(base_url=post.author.host)
+        
+        print(f"POST NODE HOST: {post_node}")
         # Change to use post.author.id instead of author_serial if it turns out inbox should actually use fqid
-        inbox_url = f"{post_node.base_url}authors/{author_serial}/inbox"
-
+        inbox_url = f"{post.author.id}/inbox"
+        print(f"INBOX URL: {inbox_url}")
         # Create the comment object according to the example format
         comment_data = {
             "type": "comment",
@@ -125,6 +335,9 @@ def comment_to_inbox(post, comment, author):
         }
 
         # Send the post to the recipient's inbox
+        print(f"INDOX URL: {inbox_url}")
+        print("sent comment is:",comment_data)
+        print(f"NODE AUTH INFO: {post_node.auth_username}   {post_node.auth_password}")
         response = requests.post(
             inbox_url,
             json=comment_data,
@@ -132,6 +345,8 @@ def comment_to_inbox(post, comment, author):
             headers={"Content-Type": "application/json"},
             timeout=5
         )
+        print(response.status_code)
+        print(response.json())
         response.raise_for_status()
         print(f"Successfully sent comment to {post.author.id}")
 

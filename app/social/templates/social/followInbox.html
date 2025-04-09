@@ -2,27 +2,66 @@
 
 {% block content %}
 <div class="container mt-4">
-    <h2>Follow Requests for You</h2> 
-    {% if follow_requests %}
-        {% for request in follow_requests %}
-        <ul>
-            <li>
-                <strong>{{ request.actor.displayName }} ({{ request.actor.id }})</strong>   wants to follow you.
-                <button class="approve-follow btn btn-success btn-sm" data-follower-id="{{ request.actor.id }}">
-                    Approve
-                </button>
-                <button class="deny-follow btn btn-danger btn-sm" data-follower-id="{{ request.actor.id }}">
-                    Deny
-                </button>
-            </li>
-        </ul>
-        {% endfor %}
-    {% else %}
-        <p>Follow requests</p>  <!--  Moved outside <ul> -->
-    {% endif %}
+    <h1 class="mb-4 text-center fw-bold">Notifications</h1>
+    
+    <!-- Navigation tabs -->
+    <div class="row mb-4">
+        <div class="col-12">
+            <div class="d-flex gap-3 flex-wrap justify-content-center">
+                <a href="{% url 'social:notifications_comments' %}" class="btn btn-secondary">
+                    <i class="bi bi-chat-text me-2"></i>Comments
+                    {% if comment_count and comment_count > 0 %}
+                    <span class="badge bg-light text-dark ms-2">{{ comment_count }}</span>
+                    {% endif %}
+                </a>
+                <a href="{% url 'social:notifications_likes' %}" class="btn btn-secondary">
+                    <i class="bi bi-heart me-2"></i>Likes
+                    {% if like_count and like_count > 0 %}
+                    <span class="badge bg-light text-dark ms-2">{{ like_count }}</span>
+                    {% endif %}
+                </a>
+                <a href="{% url 'social:web_inbox' %}" class="btn btn-primary">
+                    <i class="bi bi-person-plus me-2"></i>Follow Requests
+                    {% if follow_count and follow_count > 0 %}
+                    <span class="badge bg-light text-primary ms-2">{{ follow_count }}</span>
+                    {% endif %}
+                </a>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Follow Requests -->
+    <div class="row">
+        <div class="col-md-8 mx-auto">
+            <div class="card">
+                <div class="card-header">
+                    <h5 class="mb-0">Follow Requests for You</h5>
+                </div>
+                <div class="card-body">
+                    {% if follow_requests %}
+                        {% for request in follow_requests %}
+                            {% include "social/_author_display.html" with  author=request.actor button_class="approve-follow btn btn-success btn-sm" button_text="Approve" data_attribute_name="follower-id" data_attribute_value=request.actor.id data_attribute_display_name="display-name" data_attribute_display_name_value=request.actor.displayName second_button_class="deny-follow btn btn-danger btn-sm" second_button_text="Deny" second_data_attribute_name="follower-id" second_data_attribute_value=request.actor.id second_data_attribute_display_name="display-name" second_data_attribute_display_name_value=request.actor.displayName %}
+                        {% endfor %}
+                    {% else %}
+                        <p class="text-center">No follow requests at this time.</p>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
 </div>
 
 <script>
+    function viewAuthorProfile(authorId,page) {
+        const currentHost = window.location.origin;
+        const isLocalAuthor = authorId.includes(currentHost)
+        if (isLocalAuthor){
+            window.location.href = page
+        }
+        else{
+            window.location.href = `/social/remote-authors/${encodeURIComponent(authorId)}`;
+        }
+    }
     function getCookie(name) {
             let cookieValue = null;
             if (document.cookie && document.cookie !== "") {
@@ -42,14 +81,40 @@
         document.querySelectorAll(".approve-follow").forEach(button => {
             button.onclick = async function () {
                 let followerId = this.getAttribute("data-follower-id");
+                let displayName = this.getAttribute("data-display-name");
                 let authorId = "{{ my_author_id }}";  // Local author ID
+                            // Get current domain for comparison
+                const currentHost = window.location.origin;
+            
+                // Determine if post is from our node or foreign
+                const isLocalFollow = followerId.includes(currentHost)
+                            
+                if (!isLocalFollow){
+                    console.log("Not a local follow, sending a follow decision")
+                    const apiUrl = `/social/api/send-follow-decision-to-inbox/`;
+                    console.log("Sending follow decision to :", apiUrl);
+                    let decisionResponse = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: {
+                            'X-CSRFToken': getCookie('csrftoken'),
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json'
+                        },
+                        credentials: 'same-origin',
+                        body: JSON.stringify({
+                            follower_id: followerId,
+                            decision: "true"
+                        })
+                    });
+
+                }
 
                 // Construct follower JSON data (Modify as needed)
                 let followerData = {
                     "type": "author",
                     "id": followerId,
                     "host": followerId.split("/authors/")[0] + "/",
-                    "displayName": "Unknown",  // Modify to get actual name
+                    "displayName": displayName,
                     "page": followerId.replace("/api/", "/"),
                     "github": "",
                     "profileImage": ""
@@ -71,36 +136,74 @@
 
                 let result = await response.json();
                 if (response.ok) {
+                    // Update notification badge
+                    if (typeof window.updateNotificationBadge === 'function') {
+                        window.updateNotificationBadge();
+                    }
+                    
                     alert(result.message || "Follow request approved!");
-                    this.parentElement.innerHTML = `<span class="text-success">Approved ✅</span>`;
+                    this.closest(".d-flex").innerHTML = `<div class="alert alert-success mb-0 w-100">Follow request from ${displayName} approved!</div>`;
                 } else {
                     alert(result.error || "Error approving follow request.");
                 }
+
+
             };
         });
 
         document.querySelectorAll(".deny-follow").forEach(button => {
             button.onclick = async function () {
                 let followerId = this.getAttribute("data-follower-id");
+                let displayName = this.getAttribute("data-display-name");
                 let authorId = "{{ my_author_id }}";  // Ensure the local author ID is used
+                const currentHost = window.location.origin;
+            
+                // Determine if post is from our node or foreign
+                const isLocalFollow = followerId.includes(currentHost)
 
                 // Correct URL for denying follow requests
                 let inboxUrl = `${authorId}/inbox`;
 
                 console.log("Denying follow request, sending DELETE to:", inboxUrl); // Debugging
 
+
+                if (!isLocalFollow){
+                    console.log("Not a local follow, sending a follow decision")
+                    const apiUrl = `/social/api/send-follow-decision-to-inbox/`;
+                    console.log("Sending follow decision to :", apiUrl);
+                    let decisionResponse = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: {
+                            'X-CSRFToken': getCookie('csrftoken'),
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json'
+                        },
+                        credentials: 'same-origin',
+                        body: JSON.stringify({
+                            follower_id: followerId,
+                            decision: "false"
+                        })
+                    });
+
+                }
+
                 let response = await fetch(inboxUrl, { 
                     method: "DELETE",
                     headers: { "Content-Type": "application/json",
                             "X-CSRFToken": getCookie("csrftoken")
                      },
-                    body: JSON.stringify({ follower_id: followerId })  // ✅ Sending in body instead of URL
+                    body: JSON.stringify({ follower_id: followerId }) 
                 });
 
                 let result = await response.json();
                 if (response.ok) {
+                    // Update notification badge
+                    if (typeof window.updateNotificationBadge === 'function') {
+                        window.updateNotificationBadge();
+                    }
+                    
                     alert(result.message || "Follow request denied.");
-                    this.parentElement.innerHTML = `<span class="text-danger">Denied </span>`;
+                    this.closest(".d-flex").innerHTML = `<div class="alert alert-danger mb-0 w-100">Follow request from ${displayName} denied!</div>`;
                 } else {
                     alert(result.error || "Error denying follow request.");
                 }
@@ -109,5 +212,4 @@
 
     });
 </script>
-
 {% endblock %}
